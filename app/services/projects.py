@@ -32,7 +32,7 @@ def create_task(session: Session, project_id: int, code: str, title: str, descri
 
 def dashboard_counts(session: Session) -> dict[str, int]:
     result = {"projects": session.scalar(select(func.count(Project.id))) or 0, "tasks": session.scalar(select(func.count(Task.id))) or 0}
-    for status in ("execution", "human_review", "human_acceptance", "completed", "failed"):
+    for status in ("created", "planning", "execution", "human_review", "testing", "gemini_review", "human_acceptance", "paused", "completed", "failed", "cancelled"):
         result[status] = session.scalar(select(func.count(Task.id)).where(Task.status == status)) or 0
     return result
 

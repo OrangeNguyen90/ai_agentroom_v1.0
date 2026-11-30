@@ -12,12 +12,12 @@
    CREATE DATABASE ai_agent_room OWNER ai_agent_user;
    ```
 
-3. Trong PowerShell khởi chạy ứng dụng, đặt `$env:AI_AGENT_ROOM_DB_PASSWORD` thành mật khẩu tài khoản này. Không ghi mật khẩu vào mã nguồn hoặc kho Git. Các tùy chọn host, port, tên database và user có thể sửa trong Settings.
-4. Chạy `setup_windows.bat`, rồi `run_windows.bat`. Trong Settings, chọn **Save and test connection**, tiếp theo **Run database migrations**. Sau khi khởi động lại, kiểm tra Dashboard.
+3. Trong PowerShell khởi chạy ứng dụng, đặt `$env:AI_AGENT_ROOM_DB_PASSWORD` thành mật khẩu tài khoản này. Không ghi mật khẩu vào mã nguồn hoặc kho Git. Các tùy chọn máy chủ, cổng, database và tài khoản có thể sửa trong **Cài đặt**.
+4. Chạy `setup_windows.bat`, rồi `run_windows.bat`. Trong **Cài đặt**, chọn **Lưu & kiểm tra kết nối**, tiếp theo chọn **Chạy migration**. Sau khi migration hoàn tất, kiểm tra trang **Tổng quan**.
 
    Nếu mở EXE, dùng nút migration tương tự. Khi PostgreSQL chưa sẵn sàng, ứng dụng vẫn mở và hiển thị trạng thái Offline.
 
-5. Trong Settings, chọn Workspace Directory là thư mục cha chứa các repository dự án. Project Manager chỉ cho phép kiểm tra hoặc thực thi repository nằm trong thư mục này.
+5. Trong **Cài đặt**, chọn **Thư mục workspace** là thư mục cha chứa các repository dự án. Ứng dụng chỉ cho phép kiểm tra hoặc thực thi repository nằm trong thư mục này.
 
 ## Xây dựng và kiểm thử
 
@@ -27,11 +27,18 @@
 
 ## Quy trình sử dụng
 
-1. Tạo project, khai báo thư mục repository cục bộ và URL nếu có.
-2. Tạo task. Chuyển lần lượt qua planning, human review, execution, testing, Gemini review, human acceptance và completed.
-3. Với Claude/Gemini/ChatGPT, tạo handoff, sao chép prompt, mở trang chính thức và dán kết quả trở lại. Ứng dụng không tự đọc phiên đăng nhập trình duyệt.
-4. Với Codex, nút read-only cho phép phân tích. Để sửa mã, tạo yêu cầu trong Approval Center, xem scope và prompt, phê duyệt bằng tên người duyệt, rồi chọn Execute approved. Ứng dụng tạo branch `agent-room/...`, ghi audit, lưu kết quả và hiển thị diff. Clone GitHub cũng cần yêu cầu phê duyệt. Không tự push hoặc merge.
-5. Đính kèm file kết quả test ở Task Manager. Chỉ đánh dấu Completed sau khi có file test đã lưu kèm SHA-256 và nhập ghi chú nghiệm thu. Kết quả và lịch sử được lưu trong PostgreSQL.
+1. Trong **Dự án**, tạo dự án và khai báo thư mục repository cục bộ cùng URL nếu có. Có thể tìm dự án bằng mã, tên hoặc URL.
+2. Trong **Công việc**, tạo task bằng cách chọn tên dự án, nhập mã, tiêu đề, mô tả và mức ưu tiên. Chuyển lần lượt qua lập kế hoạch, chờ duyệt, thực hiện, kiểm thử, Gemini đánh giá, nghiệm thu và hoàn thành.
+3. Trong **Phòng AI**, chọn công việc và tác nhân. Với Claude/Gemini/ChatGPT, tạo bàn giao để sao chép prompt, mở trang chính thức và dán phản hồi trở lại. Ứng dụng không tự đọc phiên đăng nhập trình duyệt.
+4. Với Codex, nút **Chạy Codex chỉ đọc** dùng cho phân tích. Để sửa mã, trong **Phê duyệt** tạo yêu cầu, xem đầy đủ phạm vi và prompt, nhập tên người phê duyệt rồi quyết định. Sau đó chọn **Thực thi đã duyệt**. Ứng dụng tạo branch `agent-room/...`, ghi audit, lưu kết quả và hiển thị diff. Clone GitHub cũng cần yêu cầu phê duyệt. Không tự push hoặc merge.
+5. Chọn công việc trong bảng **Công việc** để đính kèm tệp kết quả kiểm thử. Chỉ đánh dấu hoàn thành sau khi có file test đã lưu kèm SHA-256 và nhập ghi chú nghiệm thu. Kết quả và lịch sử được lưu trong PostgreSQL.
+
+## Giao diện
+
+- Giao diện tiếng Việt có các trang Tổng quan, Dự án, Công việc, Phòng AI, Repository, Phê duyệt, Nhật ký và Cài đặt.
+- Các bảng có ô tìm kiếm/lọc; danh sách liên quan chọn theo mã và tên thay vì nhập ID.
+- Trang Tổng quan hiển thị số lượng dự án, công việc theo trạng thái và hướng dẫn khi PostgreSQL chưa kết nối hoặc chưa chạy migration.
+- Hỗ trợ giao diện tối và sáng trong Cài đặt. Kiểm tra Git, Codex và khả năng kết nối website bằng nút **Kiểm tra công cụ**.
 
 ## Dữ liệu và bảo mật
 
@@ -39,7 +46,7 @@
 - Mật khẩu được đọc từ `AI_AGENT_ROOM_DB_PASSWORD`; logs lọc chuỗi mật khẩu/token thường gặp. Không đưa secrets vào prompt.
 - Cơ chế sandbox phụ thuộc vào phiên bản Codex CLI thực tế. Ứng dụng kiểm tra tùy chọn `exec --sandbox` trước khi chạy và từ chối khi CLI không hỗ trợ.
 - Trạng thái Online/Offline của các website là kiểm tra khả năng kết nối TCP tới cổng 443, không xác nhận đăng nhập hay tình trạng dịch vụ.
-- Các lệnh Git trong ứng dụng là cố định; Git Inspector chỉ đọc. Lệnh ghi duy nhất tự tạo branch cho một execution đã phê duyệt.
+- Các lệnh Git trong ứng dụng là cố định; trang **Repository** chỉ đọc khi kiểm tra. Lệnh ghi duy nhất tự tạo branch cho một lần thực thi đã phê duyệt.
 
 ## Giới hạn kiểm chứng của bản dựng này
 
