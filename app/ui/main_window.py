@@ -6,24 +6,27 @@ import logging
 import shutil
 import threading
 import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QThread, Signal, Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QFrame, QGridLayout, QHeaderView, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget,
+    QScrollArea, QTabWidget, QTextBrowser,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
-from sqlalchemy import inspect, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import APP_HOME, database_url, load_settings, save_settings
 from app.core.security import redact
 from app.database.connection import make_engine, make_session_factory, session_scope, test_connection
 from app.database.models import AgentRun, Approval, Artifact, Project, RepositorySnapshot, Task, AuditEvent
-from app.database.migrate import migrate
+from app.database.migrate import migrate, schema_ready
 from app.integrations.codex_adapter import probe, run_readonly
 from app.integrations.git_service import inspect_repository
 from app.integrations.online_status import service_reachable
@@ -33,6 +36,7 @@ from app.services.execution import execute_approved
 from app.services.clone import clone_approved
 from app.services.artifacts import attach_test_result
 from app.services.workflow import TRANSITIONS, change_status, decide_approval, request_approval
+from app.ui.guidance import GUIDE_HTML, NEXT_STEPS, build_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,7 @@ STATUS_LABELS = {
     "completed": "Hoàn thành", "cancelled": "Đã hủy", "pending": "Chờ duyệt",
     "approved": "Đã duyệt", "rejected": "Đã từ chối", "used": "Đã sử dụng",
     "waiting": "Chờ phản hồi", "active": "Đang hoạt động",
+    "running": "Đang chạy",
 }
 PRIORITY_LABELS = {"low": "Thấp", "normal": "Bình thường", "high": "Cao", "critical": "Khẩn cấp"}
 
@@ -50,6 +55,13 @@ PRIORITY_LABELS = {"low": "Thấp", "normal": "Bình thường", "high": "Cao", 
 def label_for(value: object, labels: dict[str, str] | None = None) -> str:
     text = str(value)
     return (labels or STATUS_LABELS).get(text, text)
+
+
+def display_time(value: datetime | None) -> str:
+    if value is None:
+        return "—"
+    aware = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return aware.astimezone().strftime("%d/%m/%Y %H:%M")
 
 
 class Worker(QThread):
@@ -95,12 +107,21 @@ def table(headers: list[str]) -> QTableWidget:
     view.setHorizontalHeaderLabels(headers)
     view.horizontalHeader().setStretchLastSection(True)
     view.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+    view.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
     view.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     view.setAlternatingRowColors(True)
     view.setShowGrid(False)
     view.verticalHeader().setVisible(False)
     view.setMinimumHeight(220)
+    view.setAccessibleName("Bảng " + ", ".join(headers[:3]))
     return view
+
+
+def stretch_column(view: QTableWidget, column: int) -> None:
+    header = view.horizontalHeader()
+    header.setStretchLastSection(False)
+    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
 
 
 def searchable_combo(combo: QComboBox, placeholder: str = "Nhập để tìm…") -> None:
@@ -120,21 +141,71 @@ def filter_rows(view: QTableWidget, query: str) -> None:
             for column in range(view.columnCount())
         )
         view.setRowHidden(row, not matches)
+    if view.currentRow() >= 0 and view.isRowHidden(view.currentRow()):
+        view.setCurrentCell(-1, -1)
+        view.clearSelection()
 
 
-def fill(view: QTableWidget, rows: list[list[str]]) -> None:
+def fill(view: QTableWidget, rows: list[list[object]]) -> None:
+    current_id = selected_id(view)
+    view.blockSignals(True)
+    view.clearContents()
     view.setRowCount(len(rows))
+    view.setCurrentCell(-1, -1)
     for row_index, row in enumerate(rows):
         for column_index, value in enumerate(row):
-            view.setItem(row_index, column_index, QTableWidgetItem(str(value)))
+            item = QTableWidgetItem(str(value) if value is not None else "—")
+            item.setToolTip(item.text())
+            view.setItem(row_index, column_index, item)
+        if current_id is not None and str(row[0]) == str(current_id):
+            view.setCurrentCell(row_index, 1 if len(row) > 1 else 0)
     filter_rows(view, str(view.property("filterQuery") or ""))
+    view.blockSignals(False)
+    view.itemSelectionChanged.emit()
 
 
 def selected_id(view: QTableWidget) -> int | None:
     row = view.currentRow()
-    if row < 0 or view.item(row, 0) is None:
+    if row < 0 or view.isRowHidden(row) or view.item(row, 0) is None:
         return None
     return int(view.item(row, 0).text())
+
+
+def refill_combo(combo: QComboBox, choices: list[tuple[object, str]]) -> None:
+    """Keep a stable entity selection, including when new rows are inserted."""
+    current = combo.currentData()
+    combo.blockSignals(True)
+    combo.clear()
+    for identity, label in choices:
+        combo.addItem(label, identity)
+    index = combo.findData(current)
+    combo.setCurrentIndex(index if index >= 0 else (0 if choices else -1))
+    combo.blockSignals(False)
+
+
+def choice_id(combo: QComboBox) -> int | None:
+    if combo.currentIndex() < 0 or (combo.isEditable() and combo.currentText() != combo.itemText(combo.currentIndex())):
+        return None
+    return combo.currentData()
+
+
+class DetailDialog(QDialog):
+    def __init__(self, title: str, sections: list[tuple[str, str]], parent: QWidget):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(860, 640)
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        for label, content in sections:
+            text = QPlainTextEdit()
+            text.setReadOnly(True)
+            text.setPlainText(content or "Chưa có dữ liệu.")
+            text.setAccessibleName(label)
+            tabs.addTab(text, label)
+        layout.addWidget(tabs)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
 
 class EntryDialog(QDialog):
@@ -163,9 +234,27 @@ class EntryDialog(QDialog):
                 form.addRow(label, control)
             self.inputs[key] = control
         controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        controls.button(QDialogButtonBox.StandardButton.Ok).setText("Lưu")
+        controls.button(QDialogButtonBox.StandardButton.Cancel).setText("Hủy")
+        self.validation = QLabel("")
+        self.validation.setWordWrap(True)
+        form.addRow(self.validation)
         controls.accepted.connect(self.accept)
         controls.rejected.connect(self.reject)
         form.addRow(controls)
+
+    def accept(self) -> None:
+        required = {"code": "Mã", "name": "Tên dự án", "scope": "Phạm vi", "prompt": "Hướng dẫn"}
+        for key, label in required.items():
+            if key in self.inputs and not self.values()[key]:
+                self.validation.setText(f"{label} không được để trống.")
+                self.inputs[key].setFocus()
+                return
+        for key, limit in (("code", 64), ("name", 200)):
+            if key in self.inputs and len(self.values()[key]) > limit:
+                self.validation.setText(f"{required[key]} tối đa {limit} ký tự.")
+                return
+        super().accept()
 
     def values(self) -> dict[str, str]:
         return {
@@ -197,6 +286,8 @@ class TaskDialog(QDialog):
         for project_id, label in projects:
             self.project.addItem(label, project_id)
         self.project.setEnabled(task is None)
+        if task is not None:
+            self.project.setCurrentIndex(self.project.findData(task.project_id))
         self.code = QLineEdit(task.task_code if task else "")
         self.code.setPlaceholderText("Ví dụ: TASK-002")
         self.code.setEnabled(task is None)
@@ -226,9 +317,26 @@ class TaskDialog(QDialog):
         form.addRow("Ưu tiên", self.priority)
         form.addRow("Người phụ trách", self.assigned_agent)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Lưu công việc")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Hủy")
+        self.validation = QLabel("")
+        self.validation.setWordWrap(True)
+        form.addRow(self.validation)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+
+    def accept(self) -> None:
+        if self.project.currentData() is None or self.project.currentText() != self.project.itemText(self.project.currentIndex()):
+            self.validation.setText("Chọn một dự án hợp lệ trong danh sách.")
+            self.project.setFocus()
+            return
+        for control, label, limit in ((self.code, "Mã công việc", 64), (self.title, "Tiêu đề", 200)):
+            if not control.text().strip() or len(control.text().strip()) > limit:
+                self.validation.setText(f"{label} cần có từ 1 đến {limit} ký tự.")
+                control.setFocus()
+                return
+        super().accept()
 
     def values(self) -> dict[str, object]:
         return {
@@ -295,13 +403,19 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1040, 700)
         self.resize(1320, 840)
         self.settings = load_settings()
+        self.connected_database_identity: tuple | None = None
         self.engine = None
         self.factory = None
         self.workers: list[Worker] = []
         self.codex_cancel: threading.Event | None = None
         self.tool_check_running = False
+        self.connection_running = False
+        self.migration_running = False
+        self.database_buttons: list[QPushButton] = []
         self.online_status: dict[str, bool] = {}
         self.search_inputs: dict[QTableWidget, QLineEdit] = {}
+        self.prompt_drafts: dict[int, str] = {}
+        self.prompt_task_id: int | None = None
         shell = QWidget()
         self.setCentralWidget(shell)
         layout = QHBoxLayout(shell)
@@ -336,8 +450,12 @@ class MainWindow(QMainWindow):
         self._build_approvals()
         self._build_logs()
         self._build_settings()
+        self._build_guide()
         self.navigation.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.navigation.setCurrentRow(0)
+        QShortcut(QKeySequence("F1"), self, activated=lambda: self.navigation.setCurrentRow(8))
+        QShortcut(QKeySequence("F5"), self, activated=self.refresh_all)
+        QShortcut(QKeySequence("Ctrl+K"), self, activated=self.focus_search)
         self.statusBar().showMessage("Đang kiểm tra kết nối PostgreSQL…")
         self.environment.setText("Để kiểm tra Git, Codex và dịch vụ web, mở Cài đặt rồi chọn Kiểm tra công cụ.")
         self._connect_database()
@@ -346,8 +464,30 @@ class MainWindow(QMainWindow):
     def _add_page(self, title: str, description: str = "") -> QVBoxLayout:
         widget, layout = page(title, description)
         self.navigation.addItem(title)
-        self.stack.addWidget(widget)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(widget)
+        self.stack.addWidget(scroll)
         return layout
+
+    def _db_button(self, label: str, handler: Callable[[], None], layout: QHBoxLayout) -> QPushButton:
+        control = button(label, handler, layout)
+        control.setEnabled(self.factory is not None)
+        control.setToolTip("Khả dụng sau khi kết nối PostgreSQL và chạy migration.")
+        self.database_buttons.append(control)
+        return control
+
+    def _set_database_ready(self, ready: bool) -> None:
+        for control in self.database_buttons:
+            control.setEnabled(ready)
+            control.setToolTip("" if ready else "Mở Cài đặt để kết nối PostgreSQL và chạy migration.")
+
+    def focus_search(self) -> None:
+        views = {1: self.projects, 2: self.tasks, 5: self.approvals, 6: self.audit}
+        target = views.get(self.navigation.currentRow())
+        if target is not None:
+            self.search_inputs[target].setFocus()
 
     def _search(self, placeholder: str, target: QTableWidget, layout: QHBoxLayout) -> None:
         search = QLineEdit()
@@ -359,9 +499,10 @@ class MainWindow(QMainWindow):
         search.textChanged.connect(lambda value: self.filter_table(target, value))
         layout.addWidget(search, 1)
 
-    @staticmethod
-    def filter_table(view: QTableWidget, query: str) -> None:
+    def filter_table(self, view: QTableWidget, query: str) -> None:
         filter_rows(view, query)
+        if view is self.tasks:
+            self.apply_task_filters()
 
     def _metric_card(self, title: str, key: str, layout: QGridLayout, row: int, column: int) -> QLabel:
         card = QFrame()
@@ -384,7 +525,7 @@ class MainWindow(QMainWindow):
         try:
             with session_scope(self.factory) as session:
                 return action(session)
-        except (SQLAlchemyError, ValueError, RuntimeError) as exc:
+        except (SQLAlchemyError, ValueError, RuntimeError, OSError) as exc:
             logger.exception("Database operation failed")
             self._error(redact(str(exc)))
             return None
@@ -392,12 +533,20 @@ class MainWindow(QMainWindow):
     def _error(self, message: str) -> None:
         QMessageBox.warning(self, "AI Agent Room", message)
 
-    def _start_worker(self, action: Callable[[], object], done: Callable[[object], None]) -> Worker:
+    def _start_worker(self, action: Callable[[], object], done: Callable[[object], None],
+                      failed: Callable[[str], None] | None = None,
+                      finished: Callable[[], None] | None = None) -> Worker:
         worker = Worker(action, self)
         self.workers.append(worker)
         worker.succeeded.connect(done)
-        worker.failed.connect(self._error)
+        def on_failure(message):
+            if failed is not None:
+                failed(message)
+            self._error(message)
+        worker.failed.connect(on_failure)
         worker.finished.connect(lambda: self.workers.remove(worker))
+        if finished is not None:
+            worker.finished.connect(finished)
         worker.start()
         return worker
 
@@ -412,22 +561,54 @@ class MainWindow(QMainWindow):
             event.accept()
 
     def _connect_database(self) -> None:
-        try:
-            if self.engine is not None:
-                self.engine.dispose()
-            self.engine = make_engine(database_url(self.settings))
-            okay, detail = test_connection(self.engine)
+        if self.connection_running or self.migration_running or self.codex_cancel is not None:
+            self.statusBar().showMessage("Hãy chờ thao tác nền hoàn tất trước khi đổi kết nối.")
+            return
+        self.connection_running = True
+        self.factory = None
+        self._clear_database_views()
+        self.save_settings_button.setEnabled(False)
+        self.migration_button.setEnabled(False)
+        self.db_status.setText("PostgreSQL: Đang kiểm tra kết nối…")
+        self.nav_database.setText("● Đang kết nối PostgreSQL…")
+        self.setup_hint.setText("Ứng dụng đang kiểm tra kết nối. Bạn có thể mở Hướng dẫn trong lúc chờ.")
+        self.setup_hint.setVisible(True)
+        settings = dict(self.settings)
+        identity = tuple(str(settings.get(key, "")) for key in ("db_host", "db_port", "db_name", "db_user"))
+        if identity != self.connected_database_identity:
+            self.prompt_drafts.clear()
+            self.prompt_task_id = None
+            self.prompt.clear()
+            self.connected_database_identity = identity
+        previous_engine, self.engine = self.engine, None
+
+        def action():
+            engine = None
+            try:
+                if previous_engine is not None:
+                    previous_engine.dispose()
+                engine = make_engine(database_url(settings))
+                okay, detail = test_connection(engine)
+                ready = schema_ready(engine) if okay else False
+                return engine, okay, detail, ready
+            except Exception as exc:
+                if engine is not None:
+                    engine.dispose()
+                return None, False, redact(str(exc)), False
+
+        def done(result):
+            self.engine, okay, detail, ready = result
+            self.connection_running = False
+            self.save_settings_button.setEnabled(True)
+            self.migration_button.setEnabled(True)
             if not okay:
-                self.factory = None
-                self._clear_database_views()
                 self.db_status.setText(f"PostgreSQL: Ngoại tuyến · {detail}")
                 self.nav_database.setText("● PostgreSQL ngoại tuyến")
+                self.setup_hint.setText("Mở Cài đặt: kiểm tra host, cổng, database, tài khoản và biến AI_AGENT_ROOM_DB_PASSWORD, rồi Lưu & kiểm tra kết nối.")
                 self.setup_hint.setVisible(True)
                 self.statusBar().showMessage("PostgreSQL ngoại tuyến · Hãy cấu hình kết nối trong Cài đặt")
                 return
-            if not inspect(self.engine).has_table("alembic_version"):
-                self.factory = None
-                self._clear_database_views()
+            if not ready:
                 self.db_status.setText("PostgreSQL: Đã kết nối · Cần chạy migration")
                 self.nav_database.setText("● Đã kết nối · Cần migration")
                 self.setup_hint.setText("Kết nối đã sẵn sàng. Chọn Cài đặt → Chạy migration để tạo cấu trúc dữ liệu, sau đó khởi động lại kết nối.")
@@ -435,20 +616,16 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Đã kết nối PostgreSQL · Hãy chạy migration trong Cài đặt")
                 return
             self.factory = make_session_factory(self.engine)
+            self._set_database_ready(True)
             self.db_status.setText("PostgreSQL: Đã kết nối")
             self.nav_database.setText("● PostgreSQL đã kết nối")
             self.setup_hint.setVisible(False)
             self.statusBar().showMessage("Đã kết nối PostgreSQL")
             self.refresh_all()
-        except Exception as exc:
-            self.factory = None
-            self._clear_database_views()
-            self.db_status.setText(f"PostgreSQL: Ngoại tuyến · {redact(str(exc))}")
-            self.nav_database.setText("● PostgreSQL ngoại tuyến")
-            self.setup_hint.setVisible(True)
-            self.statusBar().showMessage("Không thể kết nối PostgreSQL")
+        self._start_worker(action, done, failed=lambda message: done((None, False, message, False)))
 
     def _clear_database_views(self) -> None:
+        self._set_database_ready(False)
         for view in (self.projects, self.tasks, self.recent_tasks, self.room_history, self.approvals, self.audit):
             fill(view, [])
         self.git_project.clear()
@@ -457,6 +634,7 @@ class MainWindow(QMainWindow):
             getattr(self, f"metric_{key}").setText("—")
         self.counts.setText("Dữ liệu tổng quan sẽ hiển thị khi PostgreSQL sẵn sàng.")
         self.recent_hint.setVisible(False)
+        self.task_summary.setText("Kết nối PostgreSQL trong Cài đặt để xem công việc và bước tiếp theo.")
 
     def _build_dashboard(self) -> None:
         layout = self._add_page("Tổng quan", "Theo dõi tiến độ và tiếp tục công việc gần đây.")
@@ -489,6 +667,7 @@ class MainWindow(QMainWindow):
         recent_title.setObjectName("sectionTitle")
         self.recent_tasks = table(["ID", "Mã", "Tiêu đề", "Dự án", "Trạng thái", "Cập nhật"])
         self.recent_tasks.setColumnHidden(0, True)
+        stretch_column(self.recent_tasks, 2)
         self.recent_tasks.setMinimumHeight(160)
         self.recent_tasks.doubleClicked.connect(lambda _index: self.open_recent_task())
         self.recent_hint = QLabel("Chưa có công việc. Tạo dự án và công việc đầu tiên để bắt đầu.")
@@ -500,11 +679,15 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.counts)
         layout.addWidget(self.environment)
         controls = QHBoxLayout()
-        button("＋ Tạo dự án", self.add_project, controls)
-        button("＋ Tạo công việc", self.add_task, controls)
+        self._db_button("+ Tạo dự án", self.add_project, controls)
+        self._db_button("+ Tạo công việc", self.add_task, controls)
         button("Mở Cài đặt", lambda: self.navigation.setCurrentRow(7), controls)
         button("Làm mới", self.refresh_all, controls)
         layout.addLayout(controls)
+        self.onboarding = QLabel("Bắt đầu: 1. Cài đặt PostgreSQL → 2. Tạo dự án → 3. Tạo công việc → 4. Phòng AI → 5. Kiểm thử & nghiệm thu. Nhấn F1 để xem hướng dẫn.")
+        self.onboarding.setObjectName("setupHint")
+        self.onboarding.setWordWrap(True)
+        layout.addWidget(self.onboarding)
         layout.addWidget(recent_title)
         layout.addWidget(self.recent_tasks, 1)
         layout.addWidget(self.recent_hint)
@@ -513,29 +696,63 @@ class MainWindow(QMainWindow):
     def _build_projects(self) -> None:
         layout = self._add_page("Dự án", "Quản lý repository, đường dẫn làm việc và thông tin từng dự án.")
         self.projects = table(["ID", "Mã", "Tên dự án", "Trạng thái", "Repository", "Thư mục cục bộ"])
+        self.projects.setColumnHidden(0, True)
+        stretch_column(self.projects, 2)
         layout.addWidget(self.projects)
         controls = QHBoxLayout()
         self._search("Tìm theo mã, tên hoặc repository…", self.projects, controls)
-        button("＋ Tạo dự án", self.add_project, controls)
-        button("Sửa dự án", self.edit_project, controls)
-        button("Làm mới", self.refresh_projects, controls)
+        self._db_button("+ Tạo dự án", self.add_project, controls)
+        self._db_button("Sửa dự án", self.edit_project, controls)
+        self._db_button("Làm mới", self.refresh_all, controls)
         layout.addLayout(controls)
+        self.projects_empty = QLabel("Chưa có dự án. Chọn Tạo dự án để khai báo mục tiêu và repository.")
+        self.projects_empty.setObjectName("emptyState")
+        self.projects_empty.setWordWrap(True)
+        layout.addWidget(self.projects_empty)
 
     def _build_tasks(self) -> None:
         layout = self._add_page("Công việc", "Theo dõi trạng thái, mức ưu tiên, người phụ trách và bằng chứng kiểm thử.")
         self.tasks = table(["ID", "Mã", "Tiêu đề", "Dự án", "Ưu tiên", "Trạng thái", "Phụ trách"])
+        self.tasks.setColumnHidden(0, True)
+        stretch_column(self.tasks, 2)
+        self.tasks.itemSelectionChanged.connect(self.update_task_summary)
+        self.tasks.doubleClicked.connect(lambda _index: self.show_task_details())
         layout.addWidget(self.tasks)
         search_row = QHBoxLayout()
         self._search("Tìm theo mã, tiêu đề, dự án hoặc trạng thái…", self.tasks, search_row)
+        self.task_status_filter = QComboBox()
+        self.task_status_filter.setAccessibleName("Lọc trạng thái công việc")
+        self.task_status_filter.addItem("Tất cả trạng thái", None)
+        for value in TRANSITIONS:
+            self.task_status_filter.addItem(label_for(value), value)
+        self.task_status_filter.currentIndexChanged.connect(self.apply_task_filters)
+        search_row.addWidget(self.task_status_filter)
+        self.task_project_filter = QComboBox()
+        self.task_project_filter.setAccessibleName("Lọc dự án của công việc")
+        self.task_project_filter.addItem("Tất cả dự án", None)
+        self.task_project_filter.currentIndexChanged.connect(self.apply_task_filters)
+        search_row.addWidget(self.task_project_filter)
         layout.addLayout(search_row)
+        self.tasks_empty = QLabel("Chưa có công việc. Tạo dự án trước rồi chọn Tạo công việc.")
+        self.tasks_empty.setObjectName("emptyState")
+        layout.addWidget(self.tasks_empty)
+        self.task_summary = QLabel("Chọn công việc để xem bước tiếp theo. Nhấp đúp để mở mô tả, kết quả AI và bằng chứng.")
+        self.task_summary.setWordWrap(True)
+        self.task_summary.setObjectName("setupHint")
+        self.task_summary.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.task_summary)
         controls = QHBoxLayout()
-        button("＋ Tạo công việc", self.add_task, controls)
-        button("Sửa", self.edit_task, controls)
-        button("Đổi trạng thái", self.change_task_status, controls)
-        button("Đính kèm kết quả test", self.attach_test_evidence, controls)
-        button("Lịch sử", self.task_history, controls)
-        button("Làm mới", self.refresh_tasks, controls)
+        self._db_button("+ Tạo công việc", self.add_task, controls)
+        self._db_button("Sửa", self.edit_task, controls)
+        self._db_button("Đổi trạng thái", self.change_task_status, controls)
+        self._db_button("Mở Phòng AI", self.open_task_room, controls)
         layout.addLayout(controls)
+        evidence_controls = QHBoxLayout()
+        self._db_button("Đính kèm kết quả test", self.attach_test_evidence, evidence_controls)
+        self._db_button("Chi tiết & kết quả", self.show_task_details, evidence_controls)
+        self._db_button("Xuất báo cáo", self.export_task_report, evidence_controls)
+        self._db_button("Làm mới", self.refresh_all, evidence_controls)
+        layout.addLayout(evidence_controls)
 
     def _build_room(self) -> None:
         layout = self._add_page("Phòng AI", "Tạo prompt bàn giao thủ công hoặc chạy Codex ở chế độ chỉ đọc.")
@@ -550,22 +767,36 @@ class MainWindow(QMainWindow):
         self.prompt = QPlainTextEdit()
         self.prompt.setPlaceholderText("Nhập mục tiêu, bối cảnh, giới hạn và định dạng kết quả mong muốn…")
         self.prompt.setMinimumHeight(110)
-        layout.addWidget(QLabel("Công việc"))
-        layout.addWidget(self.room_task)
-        layout.addWidget(QLabel("Tác nhân AI"))
-        layout.addWidget(self.room_agent)
+        self.prompt.setMaximumHeight(150)
+        template_controls = QHBoxLayout()
+        self._db_button("Tạo prompt mẫu", self.generate_prompt, template_controls)
+        self._db_button("Mẫu phân tích Codex", lambda: self.generate_prompt("Codex"), template_controls)
+        task_form = QFormLayout()
+        task_form.addRow("Công việc", self.room_task)
+        task_form.addRow("Tác nhân AI", self.room_agent)
+        layout.addLayout(task_form)
         layout.addWidget(self.room_online)
+        layout.addLayout(template_controls)
         layout.addWidget(self.prompt)
         controls = QHBoxLayout()
-        button("Sao chép prompt & tạo bàn giao", self.handoff, controls)
+        self._db_button("Sao chép prompt & tạo bàn giao", self.handoff, controls)
         button("Mở website chính thức", self.open_agent_website, controls)
-        button("Lưu phản hồi", self.complete_handoff, controls)
-        button("Chạy Codex chỉ đọc", self.codex_analysis, controls)
-        button("Hủy tác vụ đang chạy", self.cancel_codex, controls)
+        self._db_button("Lưu phản hồi", self.complete_handoff, controls)
         layout.addLayout(controls)
+        execution_controls = QHBoxLayout()
+        self._db_button("Chạy Codex chỉ đọc", self.codex_analysis, execution_controls)
+        self.cancel_button = button("Hủy tác vụ đang chạy", self.cancel_codex, execution_controls)
+        self.cancel_button.setEnabled(False)
+        self._db_button("Xem prompt & phản hồi", self.show_run_details, execution_controls)
+        layout.addLayout(execution_controls)
         self.room_history = table(["Lần chạy", "Công việc", "Tác nhân", "Chế độ", "Trạng thái", "Bắt đầu"])
         self.room_history.setMinimumHeight(160)
+        self.room_history.doubleClicked.connect(lambda _index: self.show_run_details())
         layout.addWidget(self.room_history)
+        self.room_hint = QLabel("Chọn một lượt chạy để xem lại prompt và kết quả. Danh sách theo công việc đang chọn (tối đa 100 lượt gần nhất).")
+        self.room_hint.setWordWrap(True)
+        layout.addWidget(self.room_hint)
+        self.room_task.currentIndexChanged.connect(self.on_room_task_changed)
 
     def _build_git(self) -> None:
         layout = self._add_page("Repository", "Kiểm tra trạng thái Git chỉ đọc hoặc yêu cầu phê duyệt thao tác clone.")
@@ -573,8 +804,8 @@ class MainWindow(QMainWindow):
         searchable_combo(self.git_project, "Tìm dự án…")
         layout.addWidget(self.git_project)
         controls = QHBoxLayout()
-        button("Kiểm tra repository", self.inspect_git, controls)
-        button("Yêu cầu duyệt clone", self.ask_clone, controls)
+        self._db_button("Kiểm tra repository", self.inspect_git, controls)
+        self._db_button("Yêu cầu duyệt clone", self.ask_clone, controls)
         layout.addLayout(controls)
         self.git_output = QPlainTextEdit()
         self.git_output.setReadOnly(True)
@@ -589,10 +820,14 @@ class MainWindow(QMainWindow):
         self._search("Lọc theo công việc, thao tác hoặc trạng thái…", self.approvals, search_row)
         layout.addLayout(search_row)
         controls = QHBoxLayout()
-        button("Yêu cầu thực thi", self.ask_execution, controls)
-        button("Xem & quyết định", self.review_approval, controls)
-        button("Thực thi đã duyệt", self.execute_selected_approval, controls)
-        button("Làm mới", self.refresh_approvals, controls)
+        self._db_button("Yêu cầu thực thi", self.ask_execution, controls)
+        self._db_button("Xem & quyết định", self.review_approval, controls)
+        self._db_button("Thực thi đã duyệt", self.execute_selected_approval, controls)
+        layout.addLayout(controls)
+        controls = QHBoxLayout()
+        self._db_button("Xem chi tiết", self.show_approval_details, controls)
+        self._db_button("Làm mới", self.refresh_all, controls)
+        self.approvals.doubleClicked.connect(lambda _index: self.show_approval_details())
         layout.addLayout(controls)
 
     def _build_logs(self) -> None:
@@ -601,7 +836,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.audit)
         controls = QHBoxLayout()
         self._search("Lọc theo sự kiện, người thực hiện hoặc mã công việc…", self.audit, controls)
-        button("Làm mới", self.refresh_audit, controls)
+        self._db_button("Chi tiết sự kiện", self.show_audit_details, controls)
+        self._db_button("Làm mới", self.refresh_audit, controls)
+        self.audit.doubleClicked.connect(lambda _index: self.show_audit_details())
         layout.addLayout(controls)
 
     def _build_settings(self) -> None:
@@ -634,8 +871,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(secret_hint)
         controls = QHBoxLayout()
         button("Chọn thư mục workspace", self.browse_workspace, controls)
-        button("Lưu & kiểm tra kết nối", self.save_and_test, controls)
-        button("Chạy migration", self.run_migrations, controls)
+        self.save_settings_button = button("Lưu & kiểm tra kết nối", self.save_and_test, controls)
+        self.migration_button = button("Chạy migration", self.run_migrations, controls)
         button("Kiểm tra công cụ", self.check_tools, controls)
         layout.addLayout(controls)
         self.tool_status = QLabel("Chưa kiểm tra. Chọn ‘Kiểm tra công cụ’ để dò Git, Codex và dịch vụ web.")
@@ -643,25 +880,79 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.tool_status)
         layout.addStretch()
 
+    def _build_guide(self) -> None:
+        layout = self._add_page("Hướng dẫn", "Quy trình, vai trò và cách xử lý sự cố. F1: hướng dẫn · F5: làm mới · Ctrl+K: tìm kiếm.")
+        self.guide = QTextBrowser()
+        self.guide.setOpenLinks(False)
+        self.guide.setHtml(GUIDE_HTML)
+        self.guide.anchorClicked.connect(self._guide_link)
+        self.guide.setAccessibleName("Hướng dẫn sử dụng AI Agent Room")
+        layout.addWidget(self.guide, 1)
+        controls = QHBoxLayout()
+        button("Mở Cài đặt", lambda: self.navigation.setCurrentRow(7), controls)
+        button("Đến Công việc", lambda: self.navigation.setCurrentRow(2), controls)
+        layout.addLayout(controls)
+
+    def _guide_link(self, url) -> None:
+        if url.scheme() == "page" and url.path().isdigit():
+            self.navigation.setCurrentRow(int(url.path()))
+
     def browse_workspace(self) -> None:
         directory = QFileDialog.getExistingDirectory(self, "Chọn thư mục workspace", self.setting_inputs["workspace"].text())
         if directory:
             self.setting_inputs["workspace"].setText(directory)
 
+    def _persist_settings(self) -> bool:
+        if self.connection_running or self.migration_running or any(worker.isRunning() for worker in self.workers):
+            self._error("Hãy chờ thao tác nền hoàn tất trước khi thay đổi cấu hình.")
+            return False
+        values = {key: value.text().strip() for key, value in self.setting_inputs.items()}
+        if not values["db_port"].isdigit() or not 1 <= int(values["db_port"]) <= 65535:
+            self._error("Cổng PostgreSQL phải là số từ 1 đến 65535.")
+            self.setting_inputs["db_port"].setFocus()
+            return False
+        if not all(values[key] for key in ("db_host", "db_name", "db_user")):
+            self._error("Nhập đầy đủ máy chủ, database và tài khoản PostgreSQL.")
+            return False
+        if not Path(values["workspace"]).expanduser().is_dir():
+            self._error("Chọn một thư mục workspace hiện có.")
+            return False
+        values["theme"] = self.theme.currentData()
+        try:
+            save_settings(values)
+        except OSError as exc:
+            self._error(f"Không lưu được cấu hình: {redact(str(exc))}")
+            return False
+        self.settings = values
+        return True
+
     def save_and_test(self) -> None:
-        self.settings = {key: value.text().strip() for key, value in self.setting_inputs.items()}
-        self.settings["theme"] = self.theme.currentData()
-        save_settings(self.settings)
+        if not self._persist_settings():
+            return
         self._connect_database()
         self.check_tools()
         self.apply_theme()
 
     def run_migrations(self) -> None:
+        if not self._persist_settings():
+            return
+        self.migration_running = True
+        self.factory = None
+        self._clear_database_views()
+        self.migration_button.setEnabled(False)
+        self.save_settings_button.setEnabled(False)
+        settings = dict(self.settings)
         self.statusBar().showMessage("Đang chạy migration PostgreSQL…")
         def done(_result):
+            self.migration_running = False
             self._connect_database()
             self.statusBar().showMessage("Đã chạy migration")
-        self._start_worker(migrate, done)
+        def reset():
+            self.migration_running = False
+            if not self.connection_running:
+                self.save_settings_button.setEnabled(True)
+                self.migration_button.setEnabled(True)
+        self._start_worker(lambda: migrate(settings), done, finished=reset)
 
     def check_tools(self) -> None:
         if self.tool_check_running:
@@ -682,8 +973,7 @@ class MainWindow(QMainWindow):
             codex_detail = probe(codex_path)[1]
             online = {name: service_reachable(host) for name, host in (("GitHub", "github.com"), ("ChatGPT", "chatgpt.com"), ("Claude", "claude.ai"), ("Gemini", "gemini.google.com"))}
             return codex_detail, online
-        worker = self._start_worker(action, done)
-        worker.finished.connect(lambda: setattr(self, "tool_check_running", False))
+        self._start_worker(action, done, finished=lambda: setattr(self, "tool_check_running", False))
 
     def apply_theme(self) -> None:
         dark = self.settings.get("theme", "dark") != "light"
@@ -701,6 +991,7 @@ class MainWindow(QMainWindow):
             }
         self.setStyleSheet(f"""
             QWidget {{ background: {colors['window']}; color: {colors['text']}; font-size: 10pt; }}
+            QLabel {{ background: transparent; }}
             QWidget#navigationPanel {{ background: {colors['panel']}; border-right: 1px solid {colors['border']}; }}
             QLabel#brand {{ color: {colors['accent']}; font-size: 14pt; font-weight: 800; letter-spacing: 1px; }}
             QLabel#navHint, QLabel#subtitle {{ color: {colors['muted']}; }}
@@ -717,12 +1008,14 @@ class MainWindow(QMainWindow):
             QListWidget#navigation::item {{ padding: 11px 10px; border-radius: 6px; margin: 2px 0; }}
             QListWidget#navigation::item:selected {{ background: {colors['selection']}; color: {colors['accent']}; font-weight: 600; }}
             QListWidget#navigation::item:hover:!selected {{ background: {colors['surface_alt']}; }}
-            QLineEdit, QPlainTextEdit, QTableWidget, QComboBox {{ background: {colors['surface']}; border: 1px solid {colors['border']}; border-radius: 6px; padding: 7px; selection-background-color: {colors['selection']}; }}
+            QLineEdit, QPlainTextEdit, QTextBrowser, QTableWidget, QComboBox {{ background: {colors['surface']}; border: 1px solid {colors['border']}; border-radius: 6px; padding: 7px; selection-background-color: {colors['selection']}; }}
+            QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{ border-color: {colors['accent']}; }}
             QTableWidget {{ alternate-background-color: {colors['surface_alt']}; padding: 4px; }}
             QHeaderView::section {{ background: {colors['surface_alt']}; border: 0; border-bottom: 1px solid {colors['border']}; padding: 8px; font-weight: 600; }}
             QPushButton {{ background: {colors['surface_alt']}; border: 1px solid {colors['border']}; border-radius: 6px; padding: 8px 12px; min-height: 20px; }}
             QPushButton:hover {{ border-color: {colors['accent']}; color: {colors['accent_hover']}; }}
             QPushButton:pressed {{ background: {colors['selection']}; }}
+            QPushButton:disabled {{ color: {colors['muted']}; background: {colors['panel']}; }}
             QStatusBar {{ background: {colors['panel']}; color: {colors['muted']}; }}
             QDialogButtonBox QPushButton {{ min-width: 86px; }}
         """)
@@ -758,7 +1051,7 @@ class MainWindow(QMainWindow):
                 .order_by(Task.updated_at.desc(), Task.id.desc())
                 .limit(8)
             ).all()
-            fill(self.recent_tasks, [[task.id, task.task_code, task.title, f"{project_code} · {project_name}", label_for(task.status), task.updated_at] for task, project_code, project_name in rows])
+            fill(self.recent_tasks, [[task.id, task.task_code, task.title, f"{project_code} · {project_name}", label_for(task.status), display_time(task.updated_at)] for task, project_code, project_name in rows])
             self.recent_hint.setVisible(not rows)
         self._run_db(load)
 
@@ -767,7 +1060,12 @@ class MainWindow(QMainWindow):
         if task_id is None:
             return
         self.navigation.setCurrentRow(2)
+        self._select_task(task_id)
+
+    def _select_task(self, task_id: int) -> None:
         self.search_inputs[self.tasks].clear()
+        self.task_status_filter.setCurrentIndex(0)
+        self.task_project_filter.setCurrentIndex(0)
         for row in range(self.tasks.rowCount()):
             if self.tasks.item(row, 0) and self.tasks.item(row, 0).text() == str(task_id):
                 self.tasks.setCurrentCell(row, 1)
@@ -778,9 +1076,9 @@ class MainWindow(QMainWindow):
         def action(session):
             projects = session.scalars(select(Project).order_by(Project.id.desc())).all()
             fill(self.projects, [[p.id, p.project_code, p.name, label_for(p.status), p.repository_url or "", p.local_path or ""] for p in projects])
-            self.git_project.clear()
-            for p in projects:
-                self.git_project.addItem(f"{p.project_code}: {p.name}", p.id)
+            refill_combo(self.git_project, [(p.id, f"{p.project_code}: {p.name}") for p in projects])
+            refill_combo(self.task_project_filter, [(None, "Tất cả dự án")] + [(p.id, f"{p.project_code}: {p.name}") for p in projects])
+            self.projects_empty.setVisible(not projects)
         self._run_db(action)
 
     def add_project(self) -> None:
@@ -812,7 +1110,7 @@ class MainWindow(QMainWindow):
                 project = session.get(Project, project_id)
                 if project:
                     for key, value in values.items():
-                        setattr(project, key, value or None if key != "name" else value)
+                        setattr(project, key, value if key in {"name", "description"} else value or None)
             self._run_db(update)
             self.refresh_projects()
 
@@ -822,10 +1120,79 @@ class MainWindow(QMainWindow):
             fill(self.tasks, [[t.id, t.task_code, t.title, f"{project_code} · {project_name}", label_for(t.priority, PRIORITY_LABELS), label_for(t.status), t.assigned_agent or ""] for t, project_code, project_name in pairs])
             for row, (task, _project_code, _project_name) in enumerate(pairs):
                 self.tasks.item(row, 5).setData(Qt.ItemDataRole.UserRole, task.status)
-            self.room_task.clear()
-            for task, _project_code, _project_name in pairs:
-                self.room_task.addItem(f"{task.task_code}: {task.title}", task.id)
+                self.tasks.item(row, 3).setData(Qt.ItemDataRole.UserRole, task.project_id)
+            refill_combo(self.room_task, [(task.id, f"{task.task_code}: {task.title}") for task, _code, _name in pairs])
+            self.on_room_task_changed()
+            self.apply_task_filters()
+            self.update_task_summary()
         self._run_db(action)
+
+    def apply_task_filters(self) -> None:
+        query = str(self.tasks.property("filterQuery") or "").casefold().strip()
+        status, project_id = self.task_status_filter.currentData(), self.task_project_filter.currentData()
+        visible = 0
+        for row in range(self.tasks.rowCount()):
+            matches = not query or any(query in self.tasks.item(row, col).text().casefold() for col in range(self.tasks.columnCount()) if self.tasks.item(row, col))
+            matches = matches and (status is None or self.tasks.item(row, 5).data(Qt.ItemDataRole.UserRole) == status)
+            matches = matches and (project_id is None or self.tasks.item(row, 3).data(Qt.ItemDataRole.UserRole) == project_id)
+            self.tasks.setRowHidden(row, not matches)
+            visible += int(matches)
+        if self.tasks.currentRow() >= 0 and self.tasks.isRowHidden(self.tasks.currentRow()):
+            self.tasks.setCurrentCell(-1, -1)
+            self.tasks.clearSelection()
+        self.tasks_empty.setVisible(visible == 0)
+        self.tasks_empty.setText("Không có công việc khớp bộ lọc. Xóa tìm kiếm hoặc chọn Tất cả." if self.tasks.rowCount() else "Chưa có công việc. Tạo dự án trước rồi chọn Tạo công việc.")
+
+    def update_task_summary(self) -> None:
+        if selected_id(self.tasks) is None:
+            self.task_summary.setText("Chọn công việc để xem bước tiếp theo. Nhấp đúp để mở mô tả, kết quả AI và bằng chứng.")
+            return
+        row = self.tasks.currentRow()
+        state = self.tasks.item(row, 5).data(Qt.ItemDataRole.UserRole)
+        self.task_summary.setText(f"{self.tasks.item(row, 1).text()} · {self.tasks.item(row, 2).text()}\n{NEXT_STEPS.get(state, 'Xem chi tiết để đối chiếu trạng thái và lịch sử.')}\nĐổi trạng thái chỉ ghi nhận quy trình, không tự gửi prompt hay chạy kiểm thử.")
+
+    def open_task_room(self) -> None:
+        task_id = selected_id(self.tasks)
+        if task_id is None:
+            self._error("Chọn một công việc trong bảng trước.")
+            return
+        self.room_task.setCurrentIndex(self.room_task.findData(task_id))
+        self.refresh_room()
+        self.navigation.setCurrentRow(3)
+        self.prompt.setFocus()
+
+    def refresh_room_if_ready(self) -> None:
+        if self.factory is not None:
+            self.refresh_room()
+
+    def on_room_task_changed(self) -> None:
+        task_id = choice_id(self.room_task)
+        if task_id != self.prompt_task_id:
+            if self.prompt_task_id is not None:
+                self.prompt_drafts[self.prompt_task_id] = self.prompt.toPlainText()
+            self.prompt.setPlainText(self.prompt_drafts.get(task_id, ""))
+            self.prompt_task_id = task_id
+        self.refresh_room_if_ready()
+
+    def generate_prompt(self, agent: str | None = None) -> None:
+        task_id = choice_id(self.room_task)
+        if task_id is None:
+            self._error("Chọn công việc trước khi tạo prompt mẫu.")
+            return
+        if self.prompt.toPlainText().strip():
+            choice = QMessageBox.question(self, "Thay nội dung prompt?", "Prompt hiện có sẽ được thay bằng mẫu mới. Tiếp tục?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if choice != QMessageBox.StandardButton.Yes:
+                return
+        def load(session):
+            row = session.execute(select(Task, Project.name).join(Project, Project.id == Task.project_id).where(Task.id == task_id)).first()
+            if row is None:
+                raise ValueError("Không tìm thấy công việc.")
+            task, project_name = row
+            return build_prompt(task.task_code, task.title, task.description, project_name, agent or self.room_agent.currentText())
+        prompt = self._run_db(load)
+        if prompt:
+            self.prompt.setPlainText(prompt)
+            self.statusBar().showMessage("Đã tạo bản nháp prompt · Đọc và bổ sung bối cảnh trước khi bàn giao")
 
     def _project_choices(self) -> list[tuple[int, str]]:
         return self._run_db(lambda session: [
@@ -858,7 +1225,7 @@ class MainWindow(QMainWindow):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
-        return task_combo.currentData() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        return choice_id(task_combo) if dialog.exec() == QDialog.DialogCode.Accepted else None
 
     def add_task(self) -> None:
         projects = self._project_choices()
@@ -872,8 +1239,15 @@ class MainWindow(QMainWindow):
             if not values["project_id"] or not values["code"] or not values["title"]:
                 self._error("Hãy chọn dự án và nhập mã cùng tiêu đề công việc.")
                 return
-            self._run_db(lambda s: create_task(s, int(values["project_id"]), str(values["code"]), str(values["title"]), str(values["description"]), str(values["priority"])))
+            def save(session):
+                task = create_task(session, int(values["project_id"]), str(values["code"]), str(values["title"]), str(values["description"]), str(values["priority"]))
+                task.assigned_agent = values["assigned_agent"]
+                return task.id
+            task_id = self._run_db(save)
             self.refresh_all()
+            if task_id is not None:
+                self.navigation.setCurrentRow(2)
+                self._select_task(task_id)
 
     def edit_task(self) -> None:
         task_id = selected_id(self.tasks)
@@ -905,20 +1279,25 @@ class MainWindow(QMainWindow):
             self._error("Chọn một công việc trong bảng trước.")
             return
         old = self.tasks.item(self.tasks.currentRow(), 5).data(Qt.ItemDataRole.UserRole)
-        choices = sorted(TRANSITIONS.get(old, set()))
+        choices = [state for state in TRANSITIONS if state in TRANSITIONS.get(old, set()) and state != "execution"]
         if not choices:
-            self._error("Công việc này không còn trạng thái tiếp theo khả dụng.")
+            self._error("Không có trạng thái khả dụng. Để sửa mã, dùng Phê duyệt → Thực thi đã duyệt.")
             return
-        display_choices = [label_for(value) for value in choices]
+        display_choices = ["Kiểm thử kết quả phân tích (không sửa mã)" if old == "human_review" and value == "testing" else label_for(value) for value in choices]
         target_label, accepted = QInputDialog.getItem(self, "Đổi trạng thái công việc", f"Trạng thái hiện tại: {label_for(old)}", display_choices, 0, False)
         if not accepted:
             return
         target = choices[display_choices.index(target_label)]
         evidence = ""
+        if old == "human_review" and target == "testing":
+            evidence, accepted = QInputDialog.getMultiLineText(self, "Duyệt kết quả phân tích", "Xác nhận đây là công việc chỉ phân tích. Ghi kết quả đã xem và lý do không cần sửa mã. Cần có phản hồi AI đã lưu.")
+            if not accepted:
+                return
         if target == "completed":
-            has_test_result = self._run_db(lambda session: session.scalar(select(Artifact.id).where(Artifact.task_id == task_id, Artifact.artifact_type == "test_result").limit(1)) is not None)
+            from app.services.evidence import has_verified_test_result
+            has_test_result = self._run_db(lambda session: has_verified_test_result(session, task_id))
             if not has_test_result:
-                self._error("Hãy đính kèm tệp kết quả kiểm thử trước khi chuyển công việc sang Hoàn thành.")
+                self._error("Cần tệp kết quả kiểm thử còn nguyên vẹn. Đính kèm lại nếu tệp đã bị xóa hoặc thay đổi.")
                 return
             evidence, accepted = QInputDialog.getMultiLineText(self, "Ghi chú nghiệm thu", "Tóm tắt kết quả kiểm thử và quyết định nghiệm thu")
             if not accepted:
@@ -927,14 +1306,73 @@ class MainWindow(QMainWindow):
         self.refresh_all()
 
     def task_history(self) -> None:
+        self.show_task_details()
+
+    def _task_bundle(self, task_id: int) -> dict | None:
+        def load(session):
+            task = session.get(Task, task_id)
+            if task is None:
+                raise ValueError("Không tìm thấy công việc.")
+            project = session.get(Project, task.project_id)
+            runs = session.scalars(select(AgentRun).where(AgentRun.task_id == task_id).order_by(AgentRun.id)).all()
+            artifacts = session.scalars(select(Artifact).where(Artifact.task_id == task_id).order_by(Artifact.id)).all()
+            events = session.scalars(select(AuditEvent).where(AuditEvent.task_id == task_id).order_by(AuditEvent.id)).all()
+            summary = (
+                f"{task.task_code} · {task.title}\nDự án: {project.project_code} · {project.name}\n"
+                f"Trạng thái: {label_for(task.status)}\nƯu tiên: {label_for(task.priority, PRIORITY_LABELS)}\n"
+                f"Phụ trách: {task.assigned_agent or 'Chưa phân công'}\nTạo: {task.created_at}\n"
+                f"Cập nhật: {task.updated_at}\nHoàn thành: {task.completed_at or 'Chưa nghiệm thu'}\n\n"
+                f"Mục tiêu / phạm vi / tiêu chí:\n{task.description or 'Chưa có mô tả.'}\n\n"
+                f"Bước tiếp theo:\n{NEXT_STEPS.get(task.status, '')}"
+            )
+            run_text = "\n\n".join(
+                f"LƯỢT #{run.id} · {run.agent_name} · {run.execution_mode} · {label_for(run.status)}\n"
+                f"Bắt đầu: {run.started_at} · Kết thúc: {run.finished_at or '—'}\n\n"
+                f"PROMPT\n{run.prompt_text}\n\nPHẢN HỒI\n{run.response_text or 'Chưa có phản hồi.'}\n"
+                f"LỖI\n{run.error_message or 'Không có lỗi được ghi nhận.'}" for run in runs
+            )
+            evidence_text = "\n\n".join(
+                f"#{artifact.id} · {artifact.artifact_type}\nTệp: {artifact.file_path}\n"
+                f"SHA-256: {artifact.checksum}\nLưu: {artifact.created_at}" for artifact in artifacts
+            )
+            from app.services.evidence import has_verified_test_result
+            verified = has_verified_test_result(session, task_id)
+            evidence_text = ("Có ít nhất một tệp kiểm thử khớp SHA-256 tại lúc xem." if verified else "Chưa có tệp kiểm thử xác minh được. Nếu tệp đã thay đổi/mất, hãy đính kèm lại.") + "\nỨng dụng xác minh tệp; người nghiệm thu chịu trách nhiệm đánh giá nội dung kết quả.\n\n" + evidence_text
+            history = "\n\n".join(f"#{event.id} · {event.created_at} · {event.actor} · {event.event_type}\n{json.dumps(event.event_payload, ensure_ascii=False, indent=2, default=str)}" for event in events)
+            return {"code": task.task_code, "title": task.title, "sections": [("Công việc", summary), ("Kết quả AI", run_text), ("Bằng chứng", evidence_text), ("Lịch sử", history)]}
+        return self._run_db(load)
+
+    def show_task_details(self) -> None:
         task_id = selected_id(self.tasks)
         if task_id is None:
             self._error("Chọn một công việc trong bảng trước.")
             return
-        def action(session):
-            events = session.scalars(select(AuditEvent).where(AuditEvent.task_id == task_id).order_by(AuditEvent.id)).all()
-            QMessageBox.information(self, "Lịch sử công việc", "\n".join(f"{e.created_at} · {e.event_type}: {e.event_payload}" for e in events) or "Chưa có sự kiện nào.")
-        self._run_db(action)
+        data = self._task_bundle(task_id)
+        if data:
+            DetailDialog(f"{data['code']} · Chi tiết công việc", data["sections"], self).exec()
+
+    def export_task_report(self) -> None:
+        task_id = selected_id(self.tasks)
+        if task_id is None:
+            self._error("Chọn một công việc trong bảng trước.")
+            return
+        data = self._task_bundle(task_id)
+        if not data:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Xuất báo cáo công việc", f"task-{task_id}-report.md", "Báo cáo Markdown (*.md)")
+        if not path:
+            return
+        content = f"# Báo cáo {data['code']}\n\nXuất lúc {datetime.now(timezone.utc).isoformat()} (UTC).\n\n"
+        for title, body in data["sections"]:
+            # Indented blocks keep AI/user content inert in Markdown viewers.
+            block = "\n".join("    " + line for line in (body or "Chưa có dữ liệu.").splitlines())
+            content += f"## {title}\n\n{block}\n\n"
+        try:
+            Path(path).write_text(redact(content), encoding="utf-8")
+        except OSError as exc:
+            self._error(f"Không xuất được báo cáo: {redact(str(exc))}")
+            return
+        self.statusBar().showMessage(f"Đã xuất báo cáo: {path}")
 
     def attach_test_evidence(self) -> None:
         task_id = selected_id(self.tasks)
@@ -946,15 +1384,34 @@ class MainWindow(QMainWindow):
             artifact = self._run_db(lambda s: attach_test_result(s, task_id, path))
             if artifact:
                 self.statusBar().showMessage(f"Đã lưu bằng chứng kiểm thử · SHA-256: {artifact.checksum}")
+                self.refresh_audit()
 
     def refresh_room(self) -> None:
         def load(session):
-            rows = session.execute(select(AgentRun, Task.task_code).join(Task, Task.id == AgentRun.task_id).order_by(AgentRun.id.desc()).limit(100)).all()
-            fill(self.room_history, [[run.id, task_code, run.agent_name, label_for(run.execution_mode, {"manual": "Bàn giao thủ công", "read-only": "Chỉ đọc"}), label_for(run.status), run.started_at] for run, task_code in rows])
+            query = select(AgentRun, Task.task_code).join(Task, Task.id == AgentRun.task_id)
+            task_id = choice_id(self.room_task)
+            if task_id is not None:
+                query = query.where(AgentRun.task_id == task_id)
+            rows = session.execute(query.order_by(AgentRun.id.desc()).limit(100)).all()
+            fill(self.room_history, [[run.id, task_code, run.agent_name, label_for(run.execution_mode, {"manual": "Bàn giao thủ công", "read-only": "Chỉ đọc", "workspace-write": "Thực thi đã duyệt"}), label_for(run.status), display_time(run.started_at)] for run, task_code in rows])
         self._run_db(load)
 
+    def show_run_details(self) -> None:
+        run_id = selected_id(self.room_history)
+        if run_id is None:
+            self._error("Chọn một lượt chạy trong lịch sử trước.")
+            return
+        def load(session):
+            run = session.get(AgentRun, run_id)
+            if run is None:
+                raise ValueError("Không tìm thấy lượt chạy.")
+            return [("Thông tin", f"Lượt #{run.id} · {run.agent_name} · {run.execution_mode}\nTrạng thái: {label_for(run.status)}\nBắt đầu: {run.started_at}\nKết thúc: {run.finished_at or '—'}\nLỗi: {run.error_message or 'Không có lỗi được ghi nhận.'}"), ("Prompt", run.prompt_text), ("Phản hồi", run.response_text or "Chưa có phản hồi.")]
+        sections = self._run_db(load)
+        if sections:
+            DetailDialog(f"Lượt #{run_id} · Prompt và phản hồi", sections, self).exec()
+
     def handoff(self) -> None:
-        task_id = self.room_task.currentData()
+        task_id = choice_id(self.room_task)
         if task_id is None:
             self._error("Hãy tạo hoặc chọn công việc trước khi bàn giao cho AI.")
             return
@@ -990,7 +1447,7 @@ class MainWindow(QMainWindow):
         if self.codex_cancel is not None:
             self._error("Đang có một thao tác AI hoặc repository chạy. Hãy chờ hoặc hủy trước khi chạy tiếp.")
             return
-        task_id = self.room_task.currentData()
+        task_id = choice_id(self.room_task)
         prompt = self.prompt.toPlainText().strip()
         if not task_id or not prompt:
             self._error("Chọn công việc và nhập prompt trước khi chạy Codex.")
@@ -1012,16 +1469,57 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Codex đang phân tích ở chế độ chỉ đọc…")
         cancel_event = threading.Event()
         self.codex_cancel = cancel_event
+        self.cancel_button.setEnabled(True)
+        def create_run(session):
+            run = AgentRun(task_id=task_id, agent_name="Codex", execution_mode="read-only", prompt_text=prompt, status="running")
+            session.add(run)
+            session.flush()
+            session.add(AuditEvent(task_id=task_id, event_type="analysis_started", actor="human", event_payload={"run_id": run.id}))
+            return run.id
+        run_id = self._run_db(create_run)
+        if run_id is None:
+            self.codex_cancel = None
+            self.cancel_button.setEnabled(False)
+            return
+        self.refresh_room()
         def done(response):
+            # Keep the result visible even if the database becomes unavailable.
+            self.git_output.setPlainText(f"Phân tích chỉ đọc · Công việc ID {task_id} · Lượt #{run_id}\n\n{response}")
             def save(session):
-                run = AgentRun(task_id=task_id, agent_name="Codex", execution_mode="read-only", prompt_text=prompt, response_text=response, status="completed")
-                session.add(run)
+                run = session.get(AgentRun, run_id)
+                run.response_text = response
+                run.status = "completed"
+                run.finished_at = datetime.now(timezone.utc)
+                session.add(AuditEvent(task_id=task_id, event_type="analysis_completed", actor="system", event_payload={"run_id": run_id}))
+                return True
+            if self._run_db(save):
+                self.refresh_room()
+                self._select_run(run_id)
+                self.statusBar().showMessage("Codex đã hoàn tất và lưu phân tích chỉ đọc · Mở prompt & phản hồi để xem")
+            else:
+                self.navigation.setCurrentRow(4)
+                self.statusBar().showMessage("Phân tích xong nhưng chưa lưu PostgreSQL · Sao chép kết quả đang hiển thị để giữ lại")
+        def failed(message):
+            def save(session):
+                run = session.get(AgentRun, run_id)
+                run.status = "cancelled" if cancel_event.is_set() else "failed"
+                run.error_message = message
+                run.finished_at = datetime.now(timezone.utc)
+                session.add(AuditEvent(task_id=task_id, event_type="analysis_failed", actor="system", event_payload={"run_id": run_id, "error": message, "cancelled": cancel_event.is_set()}))
             self._run_db(save)
             self.refresh_room()
-            self.git_output.setPlainText(response)
-            self.statusBar().showMessage("Codex đã hoàn tất phân tích chỉ đọc")
-        worker = self._start_worker(lambda: run_readonly(prompt, path, workspace, executable, cancel=cancel_event), done)
-        worker.finished.connect(lambda: setattr(self, "codex_cancel", None))
+            self.statusBar().showMessage("Phân tích đã dừng · Mở chi tiết lượt chạy để xem nguyên nhân")
+        self._start_worker(lambda: run_readonly(prompt, path, workspace, executable, cancel=cancel_event, git_executable=self.settings.get("git_path", "git")), done, failed=failed, finished=self._finish_operation)
+
+    def _select_run(self, run_id: int) -> None:
+        for row in range(self.room_history.rowCount()):
+            if self.room_history.item(row, 0).text() == str(run_id):
+                self.room_history.setCurrentCell(row, 0)
+                break
+
+    def _finish_operation(self) -> None:
+        self.codex_cancel = None
+        self.cancel_button.setEnabled(False)
 
     def cancel_codex(self) -> None:
         if self.codex_cancel is not None:
@@ -1029,7 +1527,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Đang yêu cầu hủy tác vụ…")
 
     def inspect_git(self) -> None:
-        project_id = self.git_project.currentData()
+        project_id = choice_id(self.git_project)
         if project_id is None:
             self._error("Tạo và chọn dự án có repository trước khi kiểm tra.")
             return
@@ -1047,7 +1545,7 @@ class MainWindow(QMainWindow):
         self._start_worker(lambda: inspect_repository(path, workspace, git_path), done)
 
     def ask_clone(self) -> None:
-        project_id = self.git_project.currentData()
+        project_id = choice_id(self.git_project)
         if project_id is None:
             self._error("Tạo dự án và chọn repository trước khi yêu cầu clone.")
             return
@@ -1069,6 +1567,20 @@ class MainWindow(QMainWindow):
             fill(self.approvals, [[a.id, code, label_for(a.requested_action, {"execute": "Thực thi", "clone": "Clone"}), label_for(a.risk_level, {"low": "Thấp", "medium": "Trung bình", "high": "Cao"}), label_for(a.status), a.reviewer or ""] for a, code in rows])
         self._run_db(load)
 
+    def show_approval_details(self) -> None:
+        approval_id = selected_id(self.approvals)
+        if approval_id is None:
+            self._error("Chọn một yêu cầu trong bảng trước.")
+            return
+        def load(session):
+            approval = session.get(Approval, approval_id)
+            if approval is None:
+                raise ValueError("Không tìm thấy yêu cầu.")
+            return [("Yêu cầu", f"#{approval.id} · {approval.requested_action}\nTrạng thái: {label_for(approval.status)}\nRủi ro: {approval.risk_level}\nYêu cầu lúc: {approval.requested_at}\nNgười duyệt: {approval.reviewer or 'Chưa duyệt'}\nQuyết định lúc: {approval.approved_at or '—'}\nGhi chú: {approval.review_note or 'Không có'}"), ("Phạm vi & prompt", json.dumps(approval.action_payload, ensure_ascii=False, indent=2, default=str))]
+        sections = self._run_db(load)
+        if sections:
+            DetailDialog(f"Yêu cầu #{approval_id}", sections, self).exec()
+
     def ask_execution(self) -> None:
         task_id = self._choose_task("Chọn công việc cần yêu cầu thực thi")
         if task_id is None:
@@ -1087,6 +1599,8 @@ class MainWindow(QMainWindow):
             task = session.get(Task, task_id)
             if task is None or task.task_code == "TASK-001":
                 raise ValueError("Không tìm thấy công việc hoặc công việc này được cấu hình chỉ đọc.")
+            if task.status != "human_review":
+                raise ValueError("Chuyển công việc sang Chờ duyệt trước khi tạo yêu cầu thực thi.")
             project = session.get(Project, task.project_id)
             if not project or not project.local_path:
                 raise ValueError("Dự án cần có repository cục bộ.")
@@ -1130,6 +1644,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Đang chạy thao tác đã duyệt: {label_for(action, {'execute': 'thực thi', 'clone': 'clone'})}…")
         cancel_event = threading.Event()
         self.codex_cancel = cancel_event
+        self.cancel_button.setEnabled(True)
         def done(result):
             if action == "clone":
                 self.git_output.setPlainText("\n".join(f"{key}: {value}" for key, value in result.items()))
@@ -1138,10 +1653,9 @@ class MainWindow(QMainWindow):
             self.refresh_all()
             self.statusBar().showMessage("Đã hoàn tất · Hãy xem lại kết quả trước khi nghiệm thu")
         if action == "clone":
-            worker = self._start_worker(lambda: clone_approved(self.factory, approval_id, self.settings.get("workspace", str(Path.home())), self.settings.get("git_path", "git"), cancel_event), done)
+            self._start_worker(lambda: clone_approved(self.factory, approval_id, self.settings.get("workspace", str(Path.home())), self.settings.get("git_path", "git"), cancel_event), done, failed=lambda _message: self.refresh_all(), finished=self._finish_operation)
         else:
-            worker = self._start_worker(lambda: execute_approved(self.factory, approval_id, self.settings.get("workspace", str(Path.home())), self.settings.get("git_path", "git"), self.settings.get("codex_path", "codex"), cancel_event), done)
-        worker.finished.connect(lambda: setattr(self, "codex_cancel", None))
+            self._start_worker(lambda: execute_approved(self.factory, approval_id, self.settings.get("workspace", str(Path.home())), self.settings.get("git_path", "git"), self.settings.get("codex_path", "codex"), cancel_event), done, failed=lambda _message: self.refresh_all(), finished=self._finish_operation)
 
     def review_approval(self) -> None:
         approval_id = selected_id(self.approvals)
@@ -1178,6 +1692,20 @@ class MainWindow(QMainWindow):
     def refresh_audit(self) -> None:
         def load(session):
             rows = session.execute(select(AuditEvent, Task.task_code).outerjoin(Task, Task.id == AuditEvent.task_id).order_by(AuditEvent.id.desc()).limit(300)).all()
-            fill(self.audit, [[event.id, task_code or "—", event.event_type, event.actor, event.created_at] for event, task_code in rows])
+            fill(self.audit, [[event.id, task_code or "—", event.event_type, event.actor, display_time(event.created_at)] for event, task_code in rows])
         self._run_db(load)
+
+    def show_audit_details(self) -> None:
+        event_id = selected_id(self.audit)
+        if event_id is None:
+            self._error("Chọn một sự kiện trong bảng trước.")
+            return
+        def load(session):
+            event = session.get(AuditEvent, event_id)
+            if event is None:
+                raise ValueError("Không tìm thấy sự kiện.")
+            return [("Sự kiện", f"#{event.id} · {event.event_type}\nNgười thực hiện: {event.actor}\nThời gian: {event.created_at}\nCông việc ID: {event.task_id or '—'}\n\n{json.dumps(event.event_payload, ensure_ascii=False, indent=2, default=str)}")]
+        sections = self._run_db(load)
+        if sections:
+            DetailDialog(f"Sự kiện #{event_id}", sections, self).exec()
 

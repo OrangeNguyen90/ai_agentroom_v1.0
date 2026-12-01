@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import threading
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,7 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.security import redact
 from app.database.connection import session_scope
 from app.database.models import Approval, Project, RepositorySnapshot, Task
-from app.integrations.codex_adapter import run_process
+from app.integrations.codex_adapter import check_cancelled, run_process
 from app.integrations.git_service import inspect_repository
 from app.services.workflow import record
 
@@ -40,6 +39,7 @@ def validate_clone(session: Session, approval_id: int, workspace: str) -> tuple[
 
 
 def clone_approved(factory: sessionmaker[Session], approval_id: int, workspace: str, git_executable: str = "git", cancel: threading.Event | None = None) -> dict[str, str]:
+    check_cancelled(cancel)
     with session_scope(factory) as session:
         approval, project, destination = validate_clone(session, approval_id, workspace)
         url, project_id, task_id = project.repository_url, project.id, approval.task_id

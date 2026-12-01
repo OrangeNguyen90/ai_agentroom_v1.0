@@ -39,10 +39,19 @@ def test_codex_run_uses_read_only_sandbox(tmp_path):
         calls.append((args, kwargs))
         return SimpleNamespace(returncode=0, stdout="Analysis", stderr="")
 
-    with patch("app.integrations.codex_adapter.probe", return_value=(True, "version")), patch("app.integrations.codex_adapter.shutil.which", return_value="codex"), patch("app.integrations.codex_adapter.run_process", side_effect=lambda command, prompt, timeout, cancel: fake_run(command, shell=False)):
+    with patch("app.integrations.codex_adapter.probe", return_value=(True, "version")), patch("app.integrations.codex_adapter.repository_root", return_value=repository.resolve()), patch("app.integrations.codex_adapter.shutil.which", return_value="codex"), patch("app.integrations.codex_adapter.run_process", side_effect=lambda command, prompt, timeout, cancel: fake_run(command, shell=False)):
         assert run_readonly("Inspect", str(repository), str(tmp_path)) == "Analysis"
     assert calls[0][0][2:4] == ["--sandbox", "read-only"]
     assert calls[0][1]["shell"] is False
+
+
+def test_codex_analysis_uses_configured_git_for_repository_validation(tmp_path):
+    result = SimpleNamespace(returncode=0, stdout="Analysis", stderr="")
+    with patch("app.integrations.git_service._git", return_value="") as git, \
+            patch("app.integrations.codex_adapter.probe", return_value=(True, "version")), \
+            patch("app.integrations.codex_adapter.run_process", return_value=result):
+        assert run_readonly("Inspect", str(tmp_path), str(tmp_path), git_executable="configured-git") == "Analysis"
+    git.assert_called_once_with(tmp_path.resolve(), "configured-git", "rev-parse", "--show-prefix")
 
 
 def test_process_runner_can_cancel():

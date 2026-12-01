@@ -9,7 +9,8 @@ from app.database.models import Base
 config = context.config
 if config.config_file_name:
     fileConfig(config.config_file_name)
-config.set_main_option("sqlalchemy.url", database_url().render_as_string(hide_password=False).replace("%", "%%"))
+url = config.attributes.get("database_url") or database_url()
+config.set_main_option("sqlalchemy.url", url.render_as_string(hide_password=False).replace("%", "%%"))
 target_metadata = Base.metadata
 
 

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.security import redact, repository_path
 from app.database.connection import session_scope
 from app.database.models import AgentRun, Approval, Project, RepositorySnapshot, Task
-from app.integrations.codex_adapter import probe, run_process
+from app.integrations.codex_adapter import check_cancelled, probe, run_process
 from app.integrations.git_service import inspect_repository
 from app.services.workflow import change_status, record
 
@@ -46,13 +46,17 @@ def validate_execution(session: Session, approval_id: int) -> tuple[Approval, Ta
 
 
 def _git(path: Path, executable: str, *args: str) -> str:
-    result = subprocess.run([executable, "-C", str(path), *args], capture_output=True, text=True, timeout=20, check=False, shell=False)
+    result = subprocess.run(
+        [executable, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(path), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False, shell=False,
+    )
     if result.returncode:
         raise RuntimeError(redact(result.stderr.strip() or "Git operation failed"))
     return result.stdout.strip()
 
 
 def execute_approved(factory: sessionmaker[Session], approval_id: int, workspace: str, git_executable: str = "git", codex_executable: str = "codex", cancel: threading.Event | None = None) -> dict[str, str]:
+    check_cancelled(cancel)
     with session_scope(factory) as session:
         approval, task, project = validate_execution(session, approval_id)
         path = repository_path(project.local_path or "", workspace)
@@ -72,6 +76,7 @@ def execute_approved(factory: sessionmaker[Session], approval_id: int, workspace
             raise RuntimeError("Repository has uncommitted changes; execution requires a clean tree")
         if before["commit"] != approved_commit:
             raise RuntimeError("Repository HEAD changed after approval")
+        check_cancelled(cancel)
         with session_scope(factory) as session:
             approval, task, _ = validate_execution(session, approval_id)
             change_status(session, task_id, "execution", "system")
@@ -82,6 +87,7 @@ def execute_approved(factory: sessionmaker[Session], approval_id: int, workspace
             session.flush()
             run_id = run.id
             record(session, task_id, "execution_started", "system", {"approval_id": approval_id, "branch": branch, "base_commit": before["commit"]})
+        check_cancelled(cancel)
         _git(path, git_executable, "switch", "-c", branch)
         result = run_process([codex_executable, "exec", "--sandbox", "workspace-write", "-C", str(path), "-"], prompt, 900, cancel)
         after = inspect_repository(str(path), workspace, git_executable)
@@ -96,16 +102,23 @@ def execute_approved(factory: sessionmaker[Session], approval_id: int, workspace
             change_status(session, task_id, "testing" if result.returncode == 0 else "failed", "system")
         if result.returncode:
             raise RuntimeError(redact(result.stderr.strip() or "Codex execution failed"))
-        return {"branch": branch, "output": redact(result.stdout), "diff": _git(path, git_executable, "diff", "--stat")}
+        return {"branch": branch, "output": redact(result.stdout), "diff": _git(path, git_executable, "diff", "--no-ext-diff", "--no-textconv", "--stat")}
     except Exception as exc:
         if run_id is not None:
             with session_scope(factory) as session:
                 run = session.get(AgentRun, run_id)
                 if run and run.status == "running":
-                    run.status = "failed"
+                    cancelled = "cancelled" in str(exc).lower()
+                    run.status = "cancelled" if cancelled else "failed"
                     run.finished_at = datetime.now(timezone.utc)
                     run.error_message = redact(str(exc))
-                    change_status(session, task_id, "cancelled" if "cancelled" in str(exc).lower() else "failed", "system")
+                    task = session.get(Task, task_id, with_for_update=True)
+                    if task is not None and task.status == "execution":
+                        change_status(session, task_id, "paused" if cancelled else "failed", "system")
+                    record(session, task_id, "execution_failed", "system", {
+                        "approval_id": approval_id, "run_id": run_id,
+                        "cancelled": cancelled, "error": redact(str(exc)),
+                    })
         raise
     finally:
         lock.release()

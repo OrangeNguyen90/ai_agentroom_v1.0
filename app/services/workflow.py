@@ -6,18 +6,19 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.database.models import Approval, Artifact, AuditEvent, Task
+from app.database.models import AgentRun, Approval, AuditEvent, Task
+from app.services.evidence import has_verified_test_result
 
 TRANSITIONS: dict[str, set[str]] = {
     "created": {"planning", "cancelled"},
     "planning": {"human_review", "failed", "paused", "cancelled"},
-    "human_review": {"execution", "planning", "cancelled"},
+    "human_review": {"execution", "testing", "planning", "cancelled"},
     "execution": {"testing", "failed", "paused", "cancelled"},
     "testing": {"gemini_review", "failed", "paused", "cancelled"},
     "gemini_review": {"human_acceptance", "failed", "paused", "cancelled"},
     "human_acceptance": {"completed", "gemini_review", "cancelled"},
-    "paused": {"planning", "execution", "testing", "gemini_review", "cancelled"},
-    "failed": {"planning", "execution", "testing", "gemini_review", "cancelled"},
+    "paused": {"planning", "human_review", "execution", "testing", "gemini_review", "cancelled"},
+    "failed": {"planning", "human_review", "execution", "testing", "gemini_review", "cancelled"},
     "completed": set(),
     "cancelled": set(),
 }
@@ -34,14 +35,24 @@ def change_status(session: Session, task_id: int, new_status: str, actor: str, *
     old = task.status
     if new_status not in TRANSITIONS.get(old, set()):
         raise ValueError(f"Invalid transition: {old} -> {new_status}")
-    if old == "human_review" and new_status == "execution":
+    if new_status == "execution":
         approval = session.scalar(select(Approval).where(Approval.task_id == task_id, Approval.requested_action == "execute", Approval.status == "approved").order_by(Approval.id.desc()))
         if approval is None:
             raise ValueError("Execution requires an approved request")
+    if old == "human_review" and new_status == "testing":
+        if not evidence.strip():
+            raise ValueError("Analysis review evidence is required before testing")
+        responses = session.scalars(select(AgentRun.response_text).where(
+            AgentRun.task_id == task_id,
+            AgentRun.status == "completed",
+            AgentRun.execution_mode.in_(["read-only", "manual"]),
+        ))
+        if not any(response and response.strip() for response in responses):
+            raise ValueError("A completed read-only or manual analysis result is required before testing")
     if new_status == "completed" and not evidence.strip():
         raise ValueError("Acceptance evidence is required")
-    if new_status == "completed" and session.scalar(select(Artifact.id).where(Artifact.task_id == task_id, Artifact.artifact_type == "test_result").limit(1)) is None:
-        raise ValueError("A stored test result artifact is required for completion")
+    if new_status == "completed" and not has_verified_test_result(session, task_id):
+        raise ValueError("A stored test result artifact with an available file matching its SHA-256 checksum is required for completion")
     task.status = new_status
     if new_status == "completed":
         task.completed_at = datetime.now(timezone.utc)
